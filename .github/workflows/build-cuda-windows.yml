@@ -1,15 +1,11 @@
-name: CI (CUDA, windows)
 
-# TODO: this workflow is only triggered manually because it is very heavy on the CI
-#       when we provision dedicated windows runners, we can enable it for pushes too
-# note: running this workflow manually will populate the ccache for the release builds
-#       this can be used before merging a PR to speed up the release workflow
+name: CI (CUDA 13.5, Windows)
+
 on:
-  workflow_dispatch: # allows manual triggering
+  workflow_dispatch:
 
-# note: this will run in queue with the release workflow
 concurrency:
-  group: release
+  group: release-cuda-13.5
   queue: max
 
 env:
@@ -22,41 +18,45 @@ env:
 
 jobs:
   cuda:
+    name: Build Windows x64 - CUDA 13.5
     runs-on: windows-2022
 
     permissions:
       actions: write
 
-    strategy:
-      matrix:
-        cuda: ['12.4', '13.3']
-
     steps:
       - name: Clone
-        id: checkout
         uses: actions/checkout@v6
 
-      - name: ccache
+      - name: Setup ccache
         uses: ggml-org/ccache-action@v1.2.21
         with:
-          key: release-windows-2022-x64-cuda-${{ matrix.cuda }}
+          key: release-windows-2022-x64-cuda-13.5
 
-      - name: Install Cuda Toolkit
+      - name: Install CUDA Toolkit 13.5
         uses: ./.github/actions/windows-setup-cuda
         with:
-          cuda_version: ${{ matrix.cuda }}
+          cuda_version: '13.5'
+
+      - name: Verify CUDA 13.5
+        shell: pwsh
+        run: |
+          $nvcc = Get-Command nvcc -ErrorAction Stop
+          $version = & $nvcc.Source --version
+          $version | Write-Host
+
+          if (($version -join "`n") -notmatch 'release 13\.5') {
+            throw "CUDA 13.5 was not detected. Build aborted."
+          }
 
       - name: Install Ninja
-        id: install_ninja
-        run: |
-          choco install ninja
+        run: choco install ninja -y
 
-      - name: Build
-        id: cmake_build
+      - name: Configure and Build
         shell: cmd
-        # TODO: Remove GGML_CUDA_CUB_3DOT2 flag once CCCL 3.2 is bundled within CTK and that CTK version is used in this project
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+
           cmake -S . -B build -G "Ninja Multi-Config" ^
             -DLLAMA_BUILD_SERVER=ON ^
             -DLLAMA_BUILD_BORINGSSL=ON ^
@@ -66,97 +66,59 @@ jobs:
             -DGGML_CUDA=ON ^
             -DGGML_RPC=ON ^
             -DGGML_CUDA_CUB_3DOT2=ON
+
+          if errorlevel 1 exit /b 1
+
           set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
+
           cmake --build build --config Release -j %NINJA_JOBS% -t ggml
-          cmake --build build --config Release
+          if errorlevel 1 exit /b 1
 
-      - name: ccache-clear
-        uses: ./.github/actions/ccache-clear
-        with:
-          key: release-windows-2022-x64-cuda-${{ matrix.cuda }}
+          cmake --build build --config Release -j %NINJA_JOBS%
+          if errorlevel 1 exit /b 1
 
-  hip:
-    runs-on: windows-2022
-
-    permissions:
-      actions: write
-
-    env:
-      # Make sure this is in sync with build-cache.yml
-      HIPSDK_INSTALLER_VERSION: "26.Q1"
-
-    strategy:
-      matrix:
-        include:
-          # sync with release.yml
-          - name: "radeon"
-            gpu_targets: "gfx1150;gfx1151;gfx1200;gfx1201;gfx1100;gfx1101;gfx1102;gfx1030;gfx1031;gfx1032"
-
-    steps:
-      - name: Clone
-        id: checkout
-        uses: actions/checkout@v6
-
-      - name: Grab rocWMMA package
-        id: grab_rocwmma
+      - name: Install compiled binaries
+        shell: pwsh
         run: |
-          curl -o rocwmma.deb "https://repo.radeon.com/rocm/apt/7.2.1/pool/main/r/rocwmma-dev/rocwmma-dev_2.2.0.70201-81~24.04_amd64.deb"
-          7z x rocwmma.deb
-          7z x data.tar
+          $installPath = Join-Path $env:GITHUB_WORKSPACE "package"
 
-      - name: Use ROCm Installation Cache
-        uses: actions/cache@v5
-        id: cache-rocm
-        with:
-          path: C:\Program Files\AMD\ROCm
-          key: cache-gha-rocm-${{ env.HIPSDK_INSTALLER_VERSION }}-${{ runner.os }}
+          cmake --install build --config Release --prefix $installPath
 
-      - name: Setup ROCm
-        if: steps.cache-rocm.outputs.cache-hit != 'true'
-        uses: ./.github/actions/windows-setup-rocm
-        with:
-          version: ${{ env.HIPSDK_INSTALLER_VERSION }}
-
-      - name: Verify ROCm
-        id: verify
-        run: |
-          # Find and test ROCm installation
-          $clangPath = Get-ChildItem 'C:\Program Files\AMD\ROCm\*\bin\clang.exe' | Select-Object -First 1
-          if (-not $clangPath) {
-            Write-Error "ROCm installation not found"
-            exit 1
+          if ($LASTEXITCODE -ne 0) {
+            throw "CMake installation failed."
           }
-          & $clangPath.FullName --version
 
-      - name: ccache
-        uses: ggml-org/ccache-action@v1.2.21
-        with:
-          # TODO: this build does not match the build in release.yml, so we use a different cache key
-          #       ideally, the builds should match, similar to the CUDA build above so that we would be able
-          #       to populate the ccache for the release with manual runs of this workflow
-          #key: release-windows-2022-x64-hip-${{ env.HIPSDK_INSTALLER_VERSION }}-${{ matrix.name }}
-          key: cuda-windows-2022-x64-hip-${{ env.HIPSDK_INSTALLER_VERSION }}-${{ matrix.name }}
+          $server = Get-ChildItem $installPath -Filter "llama-server.exe" -Recurse |
+            Select-Object -First 1
 
-      - name: Build
-        id: cmake_build
+          if (-not $server) {
+            throw "llama-server.exe was not found in the installation directory."
+          }
+
+          Write-Host "Found server: $($server.FullName)"
+
+      - name: Create ZIP artifact
+        shell: pwsh
         run: |
-          $env:HIP_PATH=$(Resolve-Path 'C:\Program Files\AMD\ROCm\*\bin\clang.exe' | split-path | split-path)
-          $env:CMAKE_PREFIX_PATH="${env:HIP_PATH}"
-          cmake -G "Unix Makefiles" -B build -S . `
-            -DCMAKE_C_COMPILER="${env:HIP_PATH}\bin\clang.exe" `
-            -DCMAKE_CXX_COMPILER="${env:HIP_PATH}\bin\clang++.exe" `
-            -DCMAKE_CXX_FLAGS="-I$($PWD.Path.Replace('\', '/'))/opt/rocm-7.2.1/include/" `
-            -DCMAKE_BUILD_TYPE=Release `
-            -DLLAMA_BUILD_BORINGSSL=ON `
-            -DROCM_DIR="${env:HIP_PATH}" `
-            -DGGML_HIP=ON `
-            -DGGML_HIP_ROCWMMA_FATTN=ON `
-            -DGPU_TARGETS="gfx1100"  `
-            -DGGML_RPC=ON
-          cmake --build build -j ${env:NUMBER_OF_PROCESSORS}
+          $packagePath = Join-Path $env:GITHUB_WORKSPACE "package"
+          $zipPath = Join-Path $env:GITHUB_WORKSPACE "llama-cpp-turboquant-cuda-13.5-windows-x64.zip"
 
-      - name: ccache-clear
+          Compress-Archive -Path "$packagePath\*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
+
+          Write-Host "Created artifact:"
+          Get-Item $zipPath | Format-List Name, Length, FullName
+
+      - name: Upload ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-cpp-turboquant-cuda-13.5-windows-x64
+          path: llama-cpp-turboquant-cuda-13.5-windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Clear ccache
+        if: always()
         uses: ./.github/actions/ccache-clear
         with:
-          #key: release-windows-2022-x64-hip-${{ env.HIPSDK_INSTALLER_VERSION }}-${{ matrix.name }}
-          key: cuda-windows-2022-x64-hip-${{ env.HIPSDK_INSTALLER_VERSION }}-${{ matrix.name }}
+          key: release-windows-2022-x64-cuda-13.5
