@@ -1,0 +1,126 @@
+name: Build CUDA 13.5 (Windows x64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      cuda_arch:
+        description: "CUDA architectures (89 = RTX 40, 86 = RTX 30, 120 = RTX 50, 75 = RTX 20). Separate several with ;"
+        default: "89"
+        required: true
+
+concurrency:
+  group: release-cuda-13.5
+  cancel-in-progress: false
+
+env:
+  GGML_NLOOP: 3
+  GGML_N_THREADS: 1
+
+jobs:
+  cuda:
+    name: Windows x64 - CUDA 13.5
+    runs-on: windows-2022
+    timeout-minutes: 300
+
+    permissions:
+      actions: write
+      contents: read
+
+    steps:
+      - name: Clone
+        uses: actions/checkout@v6
+
+      - name: Setup ccache
+        uses: ggml-org/ccache-action@v1.2.21
+        with:
+          key: release-windows-2022-x64-cuda-13.5
+
+      # If this step fails, open .github/actions/windows-setup-cuda/action.yml
+      # and check that it has an entry for 13.5.
+      - name: Install CUDA Toolkit 13.5
+        uses: ./.github/actions/windows-setup-cuda
+        with:
+          cuda_version: '13.5'
+
+      - name: Verify CUDA 13.5
+        shell: pwsh
+        run: |
+          $nvcc = Get-Command nvcc -ErrorAction Stop
+          $version = & $nvcc.Source --version
+          $version | Write-Host
+          if (($version -join "`n") -notmatch 'release 13\.5') {
+            throw "CUDA 13.5 was not detected. Build aborted."
+          }
+          Write-Host "CUDA_PATH = $env:CUDA_PATH"
+
+      - name: Install Ninja
+        run: choco install ninja -y
+
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure
+        shell: pwsh
+        env:
+          CUDA_ARCH: ${{ inputs.cuda_arch }}
+        run: |
+          cmake -S . -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_CUDA_ARCHITECTURES=$env:CUDA_ARCH" `
+            -DLLAMA_BUILD_SERVER=ON `
+            -DLLAMA_BUILD_BORINGSSL=ON `
+            -DGGML_NATIVE=OFF `
+            -DGGML_BACKEND_DL=ON `
+            -DGGML_CPU_ALL_VARIANTS=ON `
+            -DGGML_CUDA=ON `
+            -DGGML_RPC=ON
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
+
+      - name: Build
+        shell: pwsh
+        run: |
+          # nvcc uses a lot of RAM, so leave one core free
+          $jobs = [Math]::Max(1, [int]$env:NUMBER_OF_PROCESSORS - 1)
+          cmake --build build -j $jobs
+          if ($LASTEXITCODE -ne 0) { throw "CMake build failed" }
+
+      - name: Install compiled binaries
+        shell: pwsh
+        run: |
+          $installPath = Join-Path $env:GITHUB_WORKSPACE "package"
+          cmake --install build --prefix $installPath
+          if ($LASTEXITCODE -ne 0) { throw "CMake install failed" }
+
+          $server = Get-ChildItem $installPath -Filter "llama-server.exe" -Recurse | Select-Object -First 1
+          if (-not $server) { throw "llama-server.exe was not found in the install directory." }
+          Write-Host "Found server: $($server.FullName)"
+
+      - name: Bundle CUDA runtime DLLs
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:GITHUB_WORKSPACE "package\bin"
+          New-Item -ItemType Directory -Force $dest | Out-Null
+          Get-ChildItem (Join-Path $env:CUDA_PATH "bin") -Recurse -Include cudart64_*.dll, cublas64_*.dll, cublasLt64_*.dll |
+            Copy-Item -Destination $dest -Force
+          $copied = Get-ChildItem $dest -Filter *.dll | Where-Object { $_.Name -match 'cudart|cublas' }
+          if (-not $copied) { throw "No CUDA runtime DLLs were found to bundle." }
+          $copied | Select-Object Name, Length | Format-Table
+
+      - name: Create ZIP artifact
+        shell: pwsh
+        run: |
+          $packagePath = Join-Path $env:GITHUB_WORKSPACE "package"
+          $zipPath = Join-Path $env:GITHUB_WORKSPACE "llama-cpp-turboquant-cuda-13.5-windows-x64.zip"
+          Compress-Archive -Path "$packagePath\*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
+          Get-Item $zipPath | Format-List Name, Length
+
+      - name: Upload ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-cpp-turboquant-cuda-13.5-windows-x64
+          path: llama-cpp-turboquant-cuda-13.5-windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
