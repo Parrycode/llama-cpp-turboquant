@@ -128,31 +128,32 @@ runs:
           echo "CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           echo "CUDA_PATH_V13_3=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
+
     - name: Install Cuda Toolkit 13.5
       if: ${{ inputs.cuda_version == '13.5' }}
       shell: pwsh
       run: |
         $ErrorActionPreference = 'Stop'
-
+ 
         $cuda  = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5"
         $base  = "https://developer.download.nvidia.com/compute/cuda/redist"
         # If this 404s, check the directory listing at $base for the exact
         # manifest name (it may be redistrib_13.5.1.json for Update 1).
         $manifestVersion = "13.5.0"
-
+ 
         $components = @(
           "cuda_crt", "cuda_cudart", "cuda_nvcc", "cuda_nvrtc", "libcublas",
           "libnvvm", "cuda_nvtx", "cuda_profiler_api", "visual_studio_integration",
-          "cuda_cccl", "cuda_nvml_dev"
+          "cccl", "cuda_nvml_dev"
         )
-
+ 
         $tmp = Join-Path $env:RUNNER_TEMP "cuda-redist"
         New-Item -ItemType Directory -Force -Path $tmp, $cuda | Out-Null
-
+ 
         $manifestUrl = "$base/redistrib_$manifestVersion.json"
         Write-Host "Reading $manifestUrl"
         $manifest = (Invoke-WebRequest -Uri $manifestUrl -UseBasicParsing).Content | ConvertFrom-Json
-
+ 
         foreach ($name in $components) {
           $entry = $manifest.$name
           if (-not $entry) {
@@ -160,28 +161,28 @@ runs:
           }
           $pkg = $entry.'windows-x86_64'
           if (-not $pkg) { throw "No windows-x86_64 package for '$name'" }
-
+ 
           $url = "$base/$($pkg.relative_path)"
           $zip = Join-Path $tmp "$name.zip"
           Write-Host "Downloading $name $($entry.version)"
           curl.exe -fL --retry 3 -sS $url -o $zip
           if ($LASTEXITCODE -ne 0) { throw "Download failed: $url" }
-
+ 
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
           if ($hash -ne $pkg.sha256) { throw "SHA256 mismatch for $name" }
-
+ 
           $out = Join-Path $tmp "x_$name"
           Expand-Archive -Path $zip -DestinationPath $out -Force
           $root = Get-ChildItem $out -Directory | Select-Object -First 1
           Copy-Item "$($root.FullName)\*" $cuda -Recurse -Force
         }
-
+ 
         "$cuda\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
         if (Test-Path "$cuda\bin\x64") {
           "$cuda\bin\x64" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
         }
         "CUDA_PATH=$cuda"       | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
         "CUDA_PATH_V13_5=$cuda" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
+ 
         if (!(Test-Path "$cuda\bin\nvcc.exe")) { throw "nvcc.exe not found after install" }
-        & "$cuda\bin\nvcc.exe" --version
+        & "$cuda\bin\nvcc.exe" --version 
