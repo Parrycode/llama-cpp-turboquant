@@ -74,6 +74,8 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release `
             "-DCMAKE_CUDA_ARCHITECTURES=$env:CUDA_ARCH" `
             -DLLAMA_BUILD_SERVER=ON `
+            -DLLAMA_BUILD_TESTS=OFF `
+            -DLLAMA_BUILD_EXAMPLES=OFF `
             -DLLAMA_BUILD_BORINGSSL=ON `
             -DGGML_NATIVE=OFF `
             -DGGML_BACKEND_DL=ON `
@@ -87,8 +89,25 @@ jobs:
         run: |
           # nvcc uses a lot of RAM, so leave one core free
           $jobs = [Math]::Max(1, [int]$env:NUMBER_OF_PROCESSORS - 1)
-          cmake --build build -j $jobs
+          cmake --build build -j $jobs 2>&1 | Tee-Object -FilePath build.log
           if ($LASTEXITCODE -ne 0) { throw "CMake build failed" }
+
+      - name: Show build errors
+        if: failure()
+        shell: pwsh
+        run: |
+          if (Test-Path build.log) {
+            Select-String -Path build.log -Pattern 'FAILED:|: error|error:|fatal|ninja: build stopped|out of memory|No space left' |
+              Select-Object -First 40 | ForEach-Object { $_.Line }
+          }
+
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
 
       - name: Install compiled binaries
         shell: pwsh
